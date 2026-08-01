@@ -226,6 +226,8 @@ samples*.md
 *.json
 *.md
 !README.md
+# TTAV pipeline 的文档是代码的一部分，需要跟踪
+!tools/ttav-pipeline/docs/*.md
 .DS_Store
 reports/
 .vite/results.txt
