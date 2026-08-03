@@ -675,6 +675,15 @@ class TTAVBundleRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, {
             "status": "success",
             "sampleId": (upload_result or {}).get("sample_id") or probe_sample_id,
+            # The directory a precomputed probe actually lives in under
+            # ttav_bundles_real/. "sampleId" above is a request hash, so it can't
+            # be used to find the file — the report's in-page plot reads the
+            # bundle straight off disk and needs this name instead. Sent from
+            # here rather than rebuilt in the frontend so the naming rule stays
+            # in the two places that already own it.
+            "pregeneratedSampleId": _stable_probe_sample_id(
+                base_sample_id, train_sample_id, test_target_index, test_source_index
+            ),
             "contentPath": (upload_result or {}).get("content_path"),
             "visMethod": (upload_result or {}).get("vis_method", vis_method),
             "visId": (upload_result or {}).get("vis_id", vis_id),

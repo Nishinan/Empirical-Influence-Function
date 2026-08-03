@@ -1,8 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styles from './NewView.module.css';
+import { InlineVisualizer } from './InlineVisualizer';
+import {
+    loadInlineBundle,
+    type InlineBundle,
+    type TokenHoverTarget,
+} from './inlineBundle';
 
 const TTAV_PREFS_KEY = 'eif:ttav-launch-prefs';
 const TTAV_PREPARED_BUNDLES_KEY = 'eif:ttav-prepared-bundles';
+const INLINE_PLOT_SIZE_KEY = 'eif:inline-plot-size';
 const DEFAULT_TTAV_URL = 'http://1.94.115.154/';
 const DEFAULT_TTAV_CONTENT_PATH_TEMPLATE = '/root/project/Dataset/eif_bundles/{sampleId}';
 // Empty by default: let the EIF bundle API resolve its own on-server cache
@@ -393,6 +400,16 @@ export function normalizeImportedReport(payload: unknown, sourceName: string): I
     throw new Error('Unsupported JSON format. Expected an all-token report, or tokens + prompt_len + saliency_list/saliency_by_target.');
 }
 
+// Where the visualizer shows up when Open Visualizer / Open Full Probe is used.
+// 'inline' renders the plot in this page; 'window' is the original behaviour —
+// open the TTAV web app in a new tab — kept intact so the full tool (neighbor
+// lines, refine, time travel) stays one click away.
+//
+// Prepare sample shows nothing in either mode: it only makes the bundle ready,
+// exactly as it did before.
+type VisualizerMode = 'inline' | 'window';
+const DEFAULT_VISUALIZER_MODE: VisualizerMode = 'inline';
+
 interface TtavLaunchPrefs {
     ttavUrl: string;
     contentPathTemplate: string;
@@ -400,6 +417,7 @@ interface TtavLaunchPrefs {
     visMethod: string;
     visId: string;
     eifApiUrl: string;
+    visualizerMode: VisualizerMode;
 }
 
 interface TtavJumpPayload {
@@ -474,6 +492,45 @@ interface EifPrepareStatusPayload {
     active: boolean;
     error: boolean;
     updatedAt: number;
+}
+
+// Floating-plot geometry the user dragged to. `width` is the panel, `height` is
+// the canvas alone (the header, legend and hint sit outside it).
+interface InlinePlotSize {
+    width: number;
+    height: number;
+}
+
+const INLINE_PLOT_MIN_WIDTH = 360;
+const INLINE_PLOT_MIN_HEIGHT = 160;
+const INLINE_PLOT_DEFAULT_HEIGHT = 460;
+// Default width is twice the left column, i.e. roughly the full content width.
+// The panel is only anchored to that column, not confined to it.
+const INLINE_PLOT_DEFAULT_WIDTH_FACTOR = 2;
+
+function loadInlinePlotSize(): InlinePlotSize | null {
+    if (typeof window === 'undefined') return null;
+    try {
+        const raw = window.localStorage.getItem(INLINE_PLOT_SIZE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Partial<InlinePlotSize>;
+        if (typeof parsed.width !== 'number' || typeof parsed.height !== 'number') return null;
+        return {
+            width: Math.max(INLINE_PLOT_MIN_WIDTH, parsed.width),
+            height: Math.max(INLINE_PLOT_MIN_HEIGHT, parsed.height),
+        };
+    } catch {
+        return null;
+    }
+}
+
+function saveInlinePlotSize(size: InlinePlotSize) {
+    if (typeof window === 'undefined') return;
+    try {
+        window.localStorage.setItem(INLINE_PLOT_SIZE_KEY, JSON.stringify(size));
+    } catch {
+        // Private-mode storage failures shouldn't break the plot.
+    }
 }
 
 function loadPreparedTtavBundles(): Record<string, PreparedTtavBundleRecord> {
@@ -580,6 +637,7 @@ function loadTtavLaunchPrefs(): TtavLaunchPrefs {
         visMethod: DEFAULT_TTAV_METHOD,
         visId: DEFAULT_TTAV_VIS_ID,
         eifApiUrl: DEFAULT_EIF_API_URL,
+        visualizerMode: DEFAULT_VISUALIZER_MODE,
     };
 
     if (typeof window === 'undefined') {
@@ -621,6 +679,7 @@ function loadTtavLaunchPrefs(): TtavLaunchPrefs {
             visMethod: legacyMethod ? DEFAULT_TTAV_METHOD : (parsed.visMethod || DEFAULT_TTAV_METHOD),
             visId: parsed.visId || DEFAULT_TTAV_VIS_ID,
             eifApiUrl: legacyApiUrl ? DEFAULT_EIF_API_URL : (parsed.eifApiUrl || DEFAULT_EIF_API_URL),
+            visualizerMode: parsed.visualizerMode === 'window' ? 'window' : DEFAULT_VISUALIZER_MODE,
         };
     } catch {
         return fallbackPrefs;
@@ -872,18 +931,41 @@ function TokenSpan({
     state,
     onClick,
     title,
+    hovered = false,
+    onHoverChange,
 }: {
     token: string;
     state: TokenState;
     onClick?: () => void;
     title?: string;
+    /** Linked to the scatter plot: true when this token's point is hovered. */
+    hovered?: boolean;
+    onHoverChange?: (hovered: boolean) => void;
 }) {
     const display = token === '\n' ? '↵\n' : token === '  ' ? '→' : token;
+    const ref = useRef<HTMLSpanElement | null>(null);
+
+    // Code blocks scroll inside a fixed height, so the linked token is usually
+    // out of view — highlighting it without scrolling would look like nothing
+    // happened.
+    //
+    // scrollIntoView walks every scrollable ancestor, so this scrolls the <pre>
+    // *and* the page. That is wanted here: the plot is a floating panel pinned to
+    // the viewport, so the page is free to travel to the token without carrying
+    // the plot away. (It was briefly restricted to the <pre>'s own scrollTop,
+    // back when the plot sat in the document and page scrolling hid it.)
+    useEffect(() => {
+        if (hovered) ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }, [hovered]);
+
     return (
         <span
-            className={`${styles.token} ${styles[`token-${state}`]}`}
+            ref={ref}
+            className={`${styles.token} ${styles[`token-${state}`]}${hovered ? ` ${styles['token-linked']}` : ''}`}
             onClick={onClick}
             title={title}
+            onMouseEnter={onHoverChange ? () => onHoverChange(true) : undefined}
+            onMouseLeave={onHoverChange ? () => onHoverChange(false) : undefined}
             style={{ cursor: onClick ? 'pointer' : 'default' }}
         >
             {display}
@@ -903,6 +985,8 @@ function CodePanel({
     selectedTargetIndex,
     analyzedIndices,
     onTokenClick,
+    linkedTokenIndex,
+    onTokenHover,
 }: {
     label: string;
     badge: string;
@@ -913,6 +997,9 @@ function CodePanel({
     selectedTargetIndex?: number;
     analyzedIndices?: Set<number>;
     onTokenClick?: (idx: number) => void;
+    /** Token currently hovered in the scatter plot, if any. */
+    linkedTokenIndex?: number | null;
+    onTokenHover?: (idx: number | null) => void;
 }) {
     return (
         <div className={styles.codePanel}>
@@ -942,6 +1029,10 @@ function CodePanel({
                                 state={state}
                                 onClick={clickable ? () => onTokenClick(i) : undefined}
                                 title={clickable ? `Token ${i}: "${decodeToken(tok)}"` : undefined}
+                                hovered={linkedTokenIndex === i}
+                                onHoverChange={onTokenHover
+                                    ? (isHovered) => onTokenHover(isHovered ? i : null)
+                                    : undefined}
                             />
                         );
                     })}
@@ -974,9 +1065,14 @@ function ContextChip({ tokens }: { tokens: string[] }) {
 function TrainSampleViewer({
     detail,
     highlightPairs,
+    linkedTokenIndex,
+    onTokenHover,
 }: {
     detail: TrainSampleDetail;
     highlightPairs: CorrelationPair[];
+    /** Train-side token currently hovered in the scatter plot, if any. */
+    linkedTokenIndex?: number | null;
+    onTokenHover?: (idx: number | null) => void;
 }) {
     const tokens = useMemo(() => decodeTokens(detail.full_tokens), [detail]);
 
@@ -994,7 +1090,17 @@ function TrainSampleViewer({
                         let state: TokenState = i >= detail.answer_start_index ? 'response' : 'normal';
                         if (isTgt) state = 'selected';
                         else if (isSrc) state = 'source-highlight';
-                        return <TokenSpan key={i} token={tok} state={state} />;
+                        return (
+                            <TokenSpan
+                                key={i}
+                                token={tok}
+                                state={state}
+                                hovered={linkedTokenIndex === i}
+                                onHoverChange={onTokenHover
+                                    ? (isHovered) => onTokenHover(isHovered ? i : null)
+                                    : undefined}
+                            />
+                        );
                     })}
                 </code>
             </pre>
@@ -1108,6 +1214,8 @@ function TrainSampleGroup({
     selectedPairIds,
     onTogglePairSelection,
     comparisonSummary,
+    linkedTokenIndex,
+    onTokenHover,
 }: {
     trainIdx: number;
     pairs: CorrelationPair[];
@@ -1117,6 +1225,9 @@ function TrainSampleGroup({
     selectedPairIds?: string[];
     onTogglePairSelection?: (trainIdx: number, pairId: string) => void;
     comparisonSummary?: TrainProbeComparisonSummary;
+    /** Set only for the group the open probe belongs to. */
+    linkedTokenIndex?: number | null;
+    onTokenHover?: (idx: number | null) => void;
 }) {
     const [collapsed, setCollapsed] = useState(false);
     const bestSim = Math.max(...pairs.map(p => p.cos_sim));
@@ -1170,7 +1281,12 @@ function TrainSampleGroup({
                     {detail && (
                         <div className={styles.trainFullView}>
                             <div className={styles.subLabel}>完整训练样本 — 全量 token 进入 probe，当前 correlation token 特殊标出</div>
-                            <TrainSampleViewer detail={detail} highlightPairs={pairs} />
+                            <TrainSampleViewer
+                                detail={detail}
+                                highlightPairs={pairs}
+                                linkedTokenIndex={linkedTokenIndex}
+                                onTokenHover={onTokenHover}
+                            />
                         </div>
                     )}
                     {selectedPairCount > 0 && comparisonTokens.length > 0 && (
@@ -1276,6 +1392,30 @@ export function ReportPanel({
     const [selectedTrainPairIdsByGroup, setSelectedTrainPairIdsByGroup] = useState<Record<number, string[]>>({});
     const [trainProbeComparisons, setTrainProbeComparisons] = useState<Record<number, TrainProbeComparisonSummary>>({});
     const [showAdvancedTtav, setShowAdvancedTtav] = useState(false);
+    const [visualizerMode, setVisualizerMode] = useState<VisualizerMode>(() => loadTtavLaunchPrefs().visualizerMode);
+    // The in-page plot appears only after Prepare sample / Open Visualizer /
+    // Open Full Probe — nothing is probed eagerly on sample selection.
+    const [inlineBundle, setInlineBundle] = useState<InlineBundle | null>(null);
+    const [inlineBundleError, setInlineBundleError] = useState<string | null>(null);
+    const [inlineBundleLoading, setInlineBundleLoading] = useState(false);
+    const [hoverTarget, setHoverTarget] = useState<TokenHoverTarget | null>(null);
+    // The dock floats over the page, so it has to be dismissable without
+    // throwing the loaded bundle away.
+    const [inlinePlotCollapsed, setInlinePlotCollapsed] = useState(false);
+    // The floating plot is position:fixed, so it needs the left column's
+    // viewport coordinates to sit over that column and nothing else. Measured
+    // rather than guessed: the page width comes from `width: 95vw` plus padding,
+    // and the split is a flex ratio, so no CSS constant would track it.
+    const bottomLeftRef = useRef<HTMLDivElement | null>(null);
+    const [dockRect, setDockRect] = useState<{ left: number; width: number } | null>(null);
+    // null until the user drags the handle, so the default keeps tracking the
+    // column width instead of freezing at whatever it was on first render.
+    const [inlinePlotSize, setInlinePlotSize] = useState<InlinePlotSize | null>(() => loadInlinePlotSize());
+    const [viewport, setViewport] = useState(() => ({
+        width: typeof window === 'undefined' ? 800 : window.innerWidth,
+        height: typeof window === 'undefined' ? 900 : window.innerHeight,
+    }));
+    const resizeOriginRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
     const ttavWindowRef = useRef<Window | null>(null);
     const ttavWindowOriginRef = useRef<string | null>(null);
     const ttavWindowSampleIdRef = useRef<string | null>(null);
@@ -1302,8 +1442,9 @@ export function ReportPanel({
             visMethod: ttavVisMethod,
             visId: ttavVisId,
             eifApiUrl,
+            visualizerMode,
         } satisfies TtavLaunchPrefs));
-    }, [ttavUrl, ttavContentPathTemplate, eifBundleCacheTemplate, ttavVisMethod, ttavVisId, eifApiUrl]);
+    }, [ttavUrl, ttavContentPathTemplate, eifBundleCacheTemplate, ttavVisMethod, ttavVisId, eifApiUrl, visualizerMode]);
 
     const modelTokens   = useMemo(() => decodeTokens(report.test_sample_baseline.full_tokens), [report]);
     const correctTokens = useMemo(() => decodeTokens(report.test_sample_baseline.correct_full_tokens ?? []), [report]);
@@ -1312,6 +1453,51 @@ export function ReportPanel({
     const resolvedEifBundleCachePath = selectedSampleId
         ? resolveContentPath(eifBundleCacheTemplate, selectedSampleId)
         : '';
+
+    // Keep the floating plot aligned with the left column. ResizeObserver fires
+    // once on observe, so it supplies the initial measurement too.
+    //
+    // No scroll listener on purpose: the column's horizontal position only moves
+    // on resize, and measuring per scroll event would force a layout read on
+    // every frame of every scroll for a value that never changed.
+    useEffect(() => {
+        const node = bottomLeftRef.current;
+        if (!node) return;
+
+        const sync = () => {
+            const rect = node.getBoundingClientRect();
+            setDockRect(prev => (
+                prev && Math.abs(prev.left - rect.left) < 0.5 && Math.abs(prev.width - rect.width) < 0.5
+                    ? prev
+                    : { left: rect.left, width: rect.width }
+            ));
+            // Tracked so the size clamp re-runs on a vertical-only resize, which
+            // leaves the column's rect untouched but can still leave a dragged
+            // panel taller than the window.
+            setViewport(prev => (
+                prev.width === window.innerWidth && prev.height === window.innerHeight
+                    ? prev
+                    : { width: window.innerWidth, height: window.innerHeight }
+            ));
+        };
+
+        const observer = new ResizeObserver(sync);
+        observer.observe(node);
+        window.addEventListener('resize', sync);
+        return () => {
+            observer.disconnect();
+            window.removeEventListener('resize', sync);
+        };
+    }, []);
+
+    // Drop the plot when the report switches to another sample. Its points map to
+    // the previous sample's token indices, so leaving it up would highlight the
+    // wrong tokens in the code panels — silently, and convincingly.
+    useEffect(() => {
+        setInlineBundle(null);
+        setInlineBundleError(null);
+        setHoverTarget(null);
+    }, [selectedSampleId]);
 
     // Map from token index → PerTokenResult for quick lookup
     const perTokenMap = useMemo(() => {
@@ -1455,6 +1641,32 @@ export function ReportPanel({
         ttavWindow.postMessage(message, ttavOrigin);
     }, [buildCurrentTtavPayload]);
 
+    // Load a prepared bundle into the in-page plot. All three entry points route
+    // here when the mode is 'inline'; the window path below is left untouched.
+    //
+    // This only reads the precomputed bundle from disk, so it works under
+    // EIF_CACHE_ONLY and does not need the TTAV app or its backend to be running.
+    // A miss means the bundle was never prepared, which is what the error says.
+    const showInlineBundle = useCallback(async (
+        sampleId: string,
+        visiblePairIds: string[] = [],
+    ): Promise<InlineBundle | null> => {
+        setInlineBundleLoading(true);
+        setInlineBundleError(null);
+        setHoverTarget(null);
+        try {
+            const bundle = await loadInlineBundle(sampleId, visiblePairIds);
+            setInlineBundle(bundle);
+            return bundle;
+        } catch (error) {
+            setInlineBundle(null);
+            setInlineBundleError(error instanceof Error ? error.message : '加载 bundle 失败。');
+            return null;
+        } finally {
+            setInlineBundleLoading(false);
+        }
+    }, []);
+
     const handleExport = async () => {
         const md = generateExportMarkdown(report, {
             tokenRange: exportScope,
@@ -1571,6 +1783,20 @@ export function ReportPanel({
         const trimmedUrl = ttavUrl.trim();
         const visMethod = ttavVisMethod.trim() || DEFAULT_TTAV_METHOD;
         const visId = ttavVisId.trim() || DEFAULT_TTAV_VIS_ID;
+        // Inline mode reads the prepared bundle straight from disk — no window,
+        // no TTAV round trip. Everything below stays the original window path.
+        if (visualizerMode === 'inline') {
+            setTtavLaunchError(null);
+            setTtavLaunchStatus(`正在本页加载 ${sampleId} 的投影图…`);
+            void (async () => {
+                const bundle = await showInlineBundle(sampleId);
+                setTtavLaunchStatus(bundle
+                    ? `已在本页显示 ${sampleId}（${bundle.projection.length} 个 token）。`
+                    : null);
+            })();
+            return;
+        }
+
         if (!trimmedUrl) {
             setTtavLaunchError('TTAV URL is required.');
             return;
@@ -1688,8 +1914,12 @@ export function ReportPanel({
             return;
         }
 
-        const openedWindow = window.open(trimmedUrl, '_blank');
-        if (!openedWindow) {
+        // The probe API runs in both modes — it is what computes the probe bundle.
+        // Only what happens with the result differs: inline renders it here,
+        // window navigates the tab opened below.
+        const inline = visualizerMode === 'inline';
+        const openedWindow = inline ? null : window.open(trimmedUrl, '_blank');
+        if (!inline && !openedWindow) {
             setTtavLaunchError('Browser blocked the probe window. Please allow pop-ups for this page.');
             return;
         }
@@ -1762,6 +1992,26 @@ export function ReportPanel({
                     ...current,
                     [trainIdx]: comparisonSummary,
                 }));
+
+                // Inline mode stops here: the probe bundle now exists on disk, so
+                // the plot reads it directly. No TTAV upload, no window to drive.
+                //
+                // It has to be the *pregenerated* id — apiJson.sampleId is a hash
+                // of the request parameters, while the file on disk is named after
+                // the anchoring edge (see _stable_probe_sample_id in the API).
+                if (inline) {
+                    const probeSampleId = typeof apiJson.pregeneratedSampleId === 'string'
+                        ? apiJson.pregeneratedSampleId
+                        : null;
+                    if (!probeSampleId) {
+                        throw new Error('EIF API 未返回 pregeneratedSampleId，无法在本页加载 probe。请更新 EIF bundle API 后重试。');
+                    }
+                    const bundle = await showInlineBundle(probeSampleId, selectedPairs.map(pair => pair.id));
+                    setTtavLaunchStatus(bundle
+                        ? `已在本页显示 TRAIN #${trainIdx} 的 probe（${bundle.projection.length} 个点）。`
+                        : null);
+                    return;
+                }
 
                 const browserUploadRequired = apiJson.browserUploadRequired === true;
                 let resolvedSampleId = typeof apiJson.sampleId === 'string'
@@ -1847,7 +2097,7 @@ export function ReportPanel({
                     })),
                 };
 
-                navigateTtavWindow(openedWindow, payload);
+                if (openedWindow) navigateTtavWindow(openedWindow, payload);
                 setTtavLaunchStatus(browserUploadRequired
                     ? `Full-train probe opened for TRAIN #${trainIdx} using browser upload fallback.`
                     : `Full-train probe opened for TRAIN #${trainIdx}.`);
@@ -1855,7 +2105,7 @@ export function ReportPanel({
                 const msg = error instanceof Error ? error.message : 'Failed to open embedding probe';
                 setTtavLaunchError(msg);
                 setTtavLaunchStatus(null);
-                if (!openedWindow.closed) {
+                if (openedWindow && !openedWindow.closed) {
                     openedWindow.close();
                 }
             } finally {
@@ -2008,6 +2258,104 @@ export function ReportPanel({
         }
     };
 
+    // ── Hover linking ──
+    //
+    // One hover state drives both directions. A point hovered in the plot resolves
+    // to a token, which lights up in whichever code panel owns that side; hovering
+    // a token instead produces the same shape and the plot highlights its point.
+    // Panel geometry: the dragged size when there is one, otherwise twice the
+    // left column. Clamped every render so a size dragged wide on a big monitor
+    // doesn't hang off the screen on a small one.
+    const inlinePlotGeometry = useMemo(() => {
+        if (!dockRect) return { width: 0, height: INLINE_PLOT_DEFAULT_HEIGHT };
+        const maxWidth = Math.max(INLINE_PLOT_MIN_WIDTH, viewport.width - dockRect.left - 16);
+        // 180px leaves room for the panel's own chrome plus the bottom offset,
+        // so the header stays reachable however far the grip was dragged.
+        const maxHeight = Math.max(INLINE_PLOT_MIN_HEIGHT, viewport.height - 180);
+        const width = inlinePlotSize?.width ?? dockRect.width * INLINE_PLOT_DEFAULT_WIDTH_FACTOR;
+        const height = inlinePlotSize?.height ?? INLINE_PLOT_DEFAULT_HEIGHT;
+        return {
+            width: Math.min(Math.max(width, INLINE_PLOT_MIN_WIDTH), maxWidth),
+            height: Math.min(Math.max(height, INLINE_PLOT_MIN_HEIGHT), maxHeight),
+        };
+    }, [dockRect, inlinePlotSize, viewport]);
+
+    // Resize from the top-right corner: the panel is anchored bottom-left, so
+    // dragging right widens it and dragging up makes it taller.
+    const handleResizePointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        resizeOriginRef.current = {
+            x: event.clientX,
+            y: event.clientY,
+            width: inlinePlotGeometry.width,
+            height: inlinePlotGeometry.height,
+        };
+    }, [inlinePlotGeometry]);
+
+    const handleResizePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        const origin = resizeOriginRef.current;
+        if (!origin) return;
+        setInlinePlotSize({
+            width: origin.width + (event.clientX - origin.x),
+            height: origin.height - (event.clientY - origin.y),
+        });
+    }, []);
+
+    const handleResizePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+        if (!resizeOriginRef.current) return;
+        resizeOriginRef.current = null;
+        event.currentTarget.releasePointerCapture(event.pointerId);
+        // Persist the clamped geometry, not the raw drag, so a stored size is
+        // always one that actually fits.
+        saveInlinePlotSize(inlinePlotGeometry);
+    }, [inlinePlotGeometry]);
+
+    // Which points the plot rings and labels. A probe ships its own focus set
+    // (the matched pairs' tokens); a plain bundle has none, so it gets the same
+    // live selection the code panel highlights — target token plus its
+    // attribution sources — and follows along as the user clicks around.
+    const inlinePlotSelection = useMemo(() => {
+        if (!inlineBundle) return [];
+        if (inlineBundle.kind === 'probe') return inlineBundle.selectedPoints;
+        return ttavSelectedIndices.filter(idx => idx < inlineBundle.projection.length);
+    }, [inlineBundle, ttavSelectedIndices]);
+
+    const linkedTestTokenIndex = hoverTarget?.side === 'test' ? hoverTarget.tokenIndex : null;
+    const linkedTrainTokenIndex = hoverTarget?.side === 'train' ? hoverTarget.tokenIndex : null;
+    const linkedTrainSampleId = hoverTarget?.side === 'train' ? hoverTarget.trainSampleId : null;
+
+    const handleTestTokenHover = useCallback((idx: number | null) => {
+        if (idx === null) {
+            setHoverTarget(current => (current?.side === 'test' ? null : current));
+            return;
+        }
+        if (!inlineBundle) return;
+        setHoverTarget({
+            side: 'test',
+            tokenIndex: idx,
+            trainSampleId: null,
+            role: null,
+            token: report.test_sample_baseline.full_tokens[idx] ?? '',
+        });
+    }, [inlineBundle, report]);
+
+    const makeTrainTokenHoverHandler = useCallback((trainIdx: number, tokens: string[]) =>
+        (idx: number | null) => {
+            if (idx === null) {
+                setHoverTarget(current => (current?.side === 'train' ? null : current));
+                return;
+            }
+            if (!inlineBundle || inlineBundle.trainSampleId !== trainIdx) return;
+            setHoverTarget({
+                side: 'train',
+                tokenIndex: idx,
+                trainSampleId: trainIdx,
+                role: null,
+                token: tokens[idx] ?? '',
+            });
+        }, [inlineBundle]);
+
     // ── Render ──
 
     return (
@@ -2036,7 +2384,7 @@ export function ReportPanel({
                     {/* ── Bottom Section: Left Sticky, Right Scroll ── */}
                     <div className={styles.bottomSection}>
                         {/* ── Left Column: Model Output & Correlations ── */}
-                        <div className={styles.bottomLeft}>
+                        <div className={styles.bottomLeft} ref={bottomLeftRef}>
                             <CodePanel
                                 label="Model Output (Incorrect)"
                                 badge="MODEL"
@@ -2047,6 +2395,8 @@ export function ReportPanel({
                                 selectedTargetIndex={selectedTokIdx ?? undefined}
                                 analyzedIndices={analyzedIndices}
                                 onTokenClick={idx => setSelectedTokIdx(prev => prev === idx ? null : idx)}
+                                linkedTokenIndex={linkedTestTokenIndex}
+                                onTokenHover={inlineBundle ? handleTestTokenHover : undefined}
                             />
 
                             {selectedResult && (
@@ -2085,6 +2435,7 @@ export function ReportPanel({
                                     </div>
                                 </div>
                             )}
+
                         </div>
 
                         {/* ── Right Column: Training pairs ── */}
@@ -2190,6 +2541,32 @@ export function ReportPanel({
                                                 <div style={{ display: 'grid', gap: 4 }}>
                                                     <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                                                         <span style={{ fontWeight: 700, color: '#374151' }}>TTAV Jump</span>
+                                                        <span className={styles.modeSwitch}>
+                                                            <button
+                                                                type="button"
+                                                                className={`${styles.modeSwitchBtn} ${visualizerMode === 'inline' ? styles.modeSwitchBtnActive : ''}`}
+                                                                onClick={() => setVisualizerMode('inline')}
+                                                                title="在本页下方直接画出投影图，不打开新标签页"
+                                                            >
+                                                                本页显示
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                className={`${styles.modeSwitchBtn} ${visualizerMode === 'window' ? styles.modeSwitchBtnActive : ''}`}
+                                                                onClick={() => {
+                                                                    // Switching away means the user wants the standalone
+                                                                    // app; leaving the in-page plot behind would just be
+                                                                    // a stale panel nothing updates any more.
+                                                                    setVisualizerMode('window');
+                                                                    setInlineBundle(null);
+                                                                    setInlineBundleError(null);
+                                                                    setHoverTarget(null);
+                                                                }}
+                                                                title="打开 TTAV 网页版，功能完整（邻居线、refine、时间轴）"
+                                                            >
+                                                                新窗口
+                                                            </button>
+                                                        </span>
                                                         <span style={{
                                                             padding: '2px 8px',
                                                         borderRadius: 999,
@@ -2317,7 +2694,9 @@ export function ReportPanel({
                                         <div style={{ fontSize: 11, color: ttavLaunchError ? '#b91c1c' : '#6b7280' }}>
                                             {ttavLaunchError
                                                 ? ttavLaunchError
-                                                : (ttavLaunchStatus ?? '默认配置已经指向公网 TTAV。通常先点 “Prepare sample”，再点 “Open TTAV”。')}
+                                                : (ttavLaunchStatus ?? (visualizerMode === 'inline'
+                                                    ? '本页显示模式：先 “Prepare sample” 备好 bundle，再点 “Open Visualizer” 在下方画出投影图；probe 则点各 TRAIN 分组里的 “Open Full Probe”。'
+                                                    : '新窗口模式：通常先点 “Prepare sample”，再点 “Open Visualizer” 打开 TTAV 网页版。'))}
                                         </div>
                                         {preparingTtavBundle && ttavPrepareDetail && (
                                             <div style={{ fontSize: 11, color: '#0f766e' }}>
@@ -2345,6 +2724,10 @@ export function ReportPanel({
                                                 selectedPairIds={selectedTrainPairIdsByGroup[id] ?? []}
                                                 onTogglePairSelection={toggleTrainPairSelection}
                                                 comparisonSummary={trainProbeComparisons[id]}
+                                                linkedTokenIndex={linkedTrainSampleId === id ? linkedTrainTokenIndex : null}
+                                                onTokenHover={inlineBundle?.trainSampleId === id
+                                                    ? makeTrainTokenHoverHandler(id, report.train_sample_details[String(id)]?.full_tokens ?? [])
+                                                    : undefined}
                                             />
                                         ))}
                                     </div>
@@ -2353,6 +2736,108 @@ export function ReportPanel({
                         </div>
                     </div>
                 
+            {/* ── Embedding plot: floats over the left column, above everything ── */}
+            {(inlineBundle || inlineBundleError || inlineBundleLoading) && (
+                <div
+                    className={`${styles.inlineVisualizer}${inlinePlotCollapsed ? ` ${styles.inlineVisualizerCollapsed}` : ''}`}
+                    style={!compact && dockRect
+                        ? { left: dockRect.left, width: inlinePlotGeometry.width }
+                        : undefined}
+                >
+                    {/* Top-right grip. The panel is anchored bottom-left, so this
+                        corner is the one that grows it in both axes. */}
+                    {!compact && !inlinePlotCollapsed && (
+                        <div
+                            className={styles.inlineVisualizerResizeGrip}
+                            onPointerDown={handleResizePointerDown}
+                            onPointerMove={handleResizePointerMove}
+                            onPointerUp={handleResizePointerUp}
+                            onPointerCancel={handleResizePointerUp}
+                            onDoubleClick={() => {
+                                // Back to the default: twice the left column.
+                                setInlinePlotSize(null);
+                                if (typeof window !== 'undefined') {
+                                    window.localStorage.removeItem(INLINE_PLOT_SIZE_KEY);
+                                }
+                            }}
+                            title="拖动调整大小；双击恢复默认"
+                        />
+                    )}
+                    <div className={styles.inlineVisualizerHeader}>
+                        <span className={styles.badge} style={{ background: '#7c3aed' }}>PLOT</span>
+                        <span className={styles.codePanelLabel}>
+                            {inlineBundle?.kind === 'probe'
+                                ? `Full Probe · TRAIN #${inlineBundle.trainSampleId ?? '?'}`
+                                : 'Sample Embedding'}
+                        </span>
+                        {inlineBundle && (
+                            <span className={styles.inlineVisualizerMeta}>
+                                {inlineBundle.projection.length} 点
+                                {inlineBundle.links.length > 0
+                                    ? ` · ${inlineBundle.links.length} 条边`
+                                    : ''}
+                            </span>
+                        )}
+                        {/* Hover readout lives in the header while collapsed, so the
+                            code↔point link still says something with the plot shut. */}
+                        {inlinePlotCollapsed && hoverTarget && (
+                            <span className={styles.inlineVisualizerMeta}>
+                                {hoverTarget.side === 'train'
+                                    ? `TRAIN #${hoverTarget.trainSampleId ?? '?'}`
+                                    : 'TEST'} · @{hoverTarget.tokenIndex} · "{decodeToken(hoverTarget.token)}"
+                            </span>
+                        )}
+                        <button
+                            type="button"
+                            className={styles.inlineVisualizerDockBtn}
+                            onClick={() => setInlinePlotCollapsed(v => !v)}
+                            title={inlinePlotCollapsed ? '展开投影图' : '收起投影图（保留已加载的 bundle）'}
+                        >
+                            {inlinePlotCollapsed ? '展开 ▲' : '收起 ▼'}
+                        </button>
+                        <button
+                            type="button"
+                            className={styles.inlineVisualizerClose}
+                            onClick={() => {
+                                setInlineBundle(null);
+                                setInlineBundleError(null);
+                                setHoverTarget(null);
+                            }}
+                        >
+                            关闭
+                        </button>
+                    </div>
+                    {inlineBundleLoading && (
+                        <div className={styles.inlineVisualizerNotice}>正在加载 bundle…</div>
+                    )}
+                    {inlineBundleError && !inlineBundleLoading && (
+                        <div className={`${styles.inlineVisualizerNotice} ${styles.inlineVisualizerError}`}>
+                            {inlineBundleError}
+                        </div>
+                    )}
+                    {inlineBundle && !inlineBundleLoading && (
+                        <>
+                            <InlineVisualizer
+                                key={inlineBundle.sampleId}
+                                bundle={inlineBundle}
+                                hoverTarget={hoverTarget}
+                                onHoverTargetChange={setHoverTarget}
+                                selectedPoints={inlinePlotSelection}
+                                canvasHeight={inlinePlotGeometry.height}
+                            />
+                            <div className={styles.inlineVisualizerHint}>
+                                {hoverTarget
+                                    ? `${hoverTarget.side === 'train'
+                                        ? `TRAIN #${hoverTarget.trainSampleId ?? '?'}`
+                                        : 'TEST'} · @${hoverTarget.tokenIndex}`
+                                        + `${hoverTarget.role ? ` · ${hoverTarget.role}` : ''}`
+                                        + ` · "${decodeToken(hoverTarget.token)}"`
+                                    : '鼠标划过任意一个点，即可在上方代码中定位它；反之亦然。'}
+                            </div>
+                        </>
+                    )}
+                </div>
+            )}
         </div>
     );
 }

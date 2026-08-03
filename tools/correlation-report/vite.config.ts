@@ -107,6 +107,24 @@ function experimentDataPlugin(): Plugin {
     return readFileSync(filePath, 'utf-8')
   }
 
+  // Same bundle, minus `embeddings`. The 3584-dim vectors are ~99% of a payload
+  // (9-10 MB per sample) and only matter when uploading to TTAV, which still
+  // uses the full endpoint above. The in-page scatter plot needs the 2-D
+  // projection and the token metadata, so it reads this instead.
+  function readRealBundleProjection(sampleId: string): string | null {
+    const raw = readRealBundlePayload(sampleId)
+    if (raw === null) return null
+    try {
+      const parsed = JSON.parse(raw) as { bundle?: Record<string, unknown> }
+      if (parsed.bundle && typeof parsed.bundle === 'object') {
+        delete parsed.bundle.embeddings
+      }
+      return JSON.stringify(parsed)
+    } catch {
+      return null
+    }
+  }
+
   function addMiddleware(server: MiddlewareServer) {
     server.middlewares.use((req, res, next) => {
       const reqUrl = req.url ?? ''
@@ -131,6 +149,16 @@ function experimentDataPlugin(): Plugin {
       const resultsM = reqUrl.match(/^\/data\/results\/([^/?]+\.json)/)
       if (resultsM) {
         const content = readDataFile(decodeURIComponent(resultsM[1]))
+        if (content !== null) {
+          res.setHeader('Content-Type', 'application/json')
+          res.setHeader('Cache-Control', 'no-cache')
+          res.end(content)
+          return
+        }
+      }
+      const projectionM = reqUrl.match(/^\/data\/real-bundles\/([^/?]+)\/projection\.json/)
+      if (projectionM) {
+        const content = readRealBundleProjection(decodeURIComponent(projectionM[1]))
         if (content !== null) {
           res.setHeader('Content-Type', 'application/json')
           res.setHeader('Cache-Control', 'no-cache')
@@ -182,6 +210,14 @@ function experimentDataPlugin(): Plugin {
             type: 'asset',
             fileName: `data/real-bundles/${sampleId}/bundle_payload.json`,
             source: content,
+          })
+        }
+        const projection = readRealBundleProjection(sampleId)
+        if (projection) {
+          this.emitFile({
+            type: 'asset',
+            fileName: `data/real-bundles/${sampleId}/projection.json`,
+            source: projection,
           })
         }
       }
