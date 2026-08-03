@@ -107,11 +107,20 @@ function experimentDataPlugin(): Plugin {
     return readFileSync(filePath, 'utf-8')
   }
 
-  // Same bundle, minus `embeddings`. The 3584-dim vectors are ~99% of a payload
-  // (9-10 MB per sample) and only matter when uploading to TTAV, which still
-  // uses the full endpoint above. The in-page scatter plot needs the 2-D
-  // projection and the token metadata, so it reads this instead.
+  // The bundle without `embeddings`. Those vectors are ~99% of a payload — 9-10 MB
+  // for a 3584-dim sample, 250 MB for a 4096-dim probe — and nothing in the
+  // in-page plot reads them; they exist for TTAV's neighbour lines and refine.
+  //
+  // Prefer a projection.json written at build time and stream it back untouched.
+  // The fallback strips the field out of the full payload, which means parsing the
+  // whole document on every request: fine for a 10 MB bundle, ruinous for a 250 MB
+  // one, and that cost lands on each click once probes are built on demand.
   function readRealBundleProjection(sampleId: string): string | null {
+    if (!isSafeSegment(sampleId)) return null
+
+    const slimPath = join(REAL_BUNDLE_DIR, sampleId, 'projection.json')
+    if (existsSync(slimPath)) return readFileSync(slimPath, 'utf-8')
+
     const raw = readRealBundlePayload(sampleId)
     if (raw === null) return null
     try {

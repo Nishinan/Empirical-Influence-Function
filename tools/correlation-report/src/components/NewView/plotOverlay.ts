@@ -15,6 +15,15 @@
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+// Gap enforced between label boxes, in screen px. Density falls out of this and
+// the zoom level together: zooming spreads the points, so more labels fit.
+const LABEL_GAP = 12;
+
+// Ceiling on automatically-placed labels. Collision culling alone still admits
+// several hundred on a large probe, which reads as texture rather than as text.
+// Focus labels are placed before this and are never counted against it.
+const MAX_AUTO_LABELS = 70;
+
 export interface ProbeLink {
     fromPoint: number;
     toPoint: number;
@@ -44,6 +53,8 @@ export interface PlotOverlayProps {
     /** The bundle's text_list, e.g. "P131: \n" or "XS60:  error". */
     textList: string[];
     showLabel: boolean;
+    /** Point ids in the order they should compete for label space. */
+    labelOrder?: number[];
     showIndex: boolean;
     pointSize: number;
 }
@@ -243,7 +254,11 @@ export class PlotOverlay {
 
         const group = document.createElementNS(SVG_NS, 'g');
         const occupied: { x: number; y: number; width: number; height: number }[] = [];
-        const padding = 2;
+        // Real separation, not just non-overlap. At the old 2px two labels could sit
+        // flush against each other, which on a 5000-point probe produced a wall of
+        // text rather than a labelled plot.
+        const padding = LABEL_GAP;
+        let autoLabels = 0;
 
         const renderLabel = (loc: { x: number; y: number }, content: string, forceVisible: boolean) => {
             const fontSize = forceVisible ? 13 : 10;
@@ -308,12 +323,27 @@ export class PlotOverlay {
             if (content) renderLabel(loc, content, true);
         });
 
-        for (let i = 0; i < pointX.length; i++) {
-            if (forced.has(i)) continue;
+        // Order decides who wins the space, and index order gave it to whichever
+        // tokens happened to come first in the train sample. labelOrder puts the
+        // meaningful points (sources, targets) ahead of context.
+        const order = this.props.labelOrder ?? null;
+        const total = pointX.length;
+        for (let n = 0; n < total; n++) {
+            if (autoLabels >= MAX_AUTO_LABELS) break;
+            const i = order ? order[n] : n;
+            if (i === undefined || forced.has(i)) continue;
             const loc = this.locate(i);
-            if (!loc) continue;
+            // Off-screen points are skipped rather than laid out invisibly: they
+            // would otherwise consume the label budget, and skipping them is what
+            // makes zooming in reveal more labels instead of the same few.
+            if (!loc || loc.x < -40 || loc.y < -20
+                || loc.x > this.props.proxy.width + 40
+                || loc.y > this.props.proxy.height + 20) continue;
             const content = formatPointLabel(i, textList[i] ?? '', showLabel, showIndex);
-            if (content) renderLabel(loc, content, false);
+            if (!content) continue;
+            const before = occupied.length;
+            renderLabel(loc, content, false);
+            if (occupied.length > before) autoLabels += 1;
         }
 
         this.svg.appendChild(group);

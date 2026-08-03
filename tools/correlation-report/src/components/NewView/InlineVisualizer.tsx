@@ -23,6 +23,14 @@ import {
 } from './inlineBundle';
 import styles from './NewView.module.css';
 
+/** Restate an `rgba(r, g, b, a)` colour at a different alpha. */
+function withAlpha(color: string, alpha: number): string {
+    const match = color.match(/^rgba?\(([^)]+)\)$/);
+    if (!match) return color;
+    const [r, g, b] = match[1].split(',').map(part => part.trim());
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
 function describeToken(token: string): string {
     if (token === '\n') return '↵';
     if (token.trim() === '') return `"${token}"`;
@@ -54,8 +62,9 @@ export function InlineVisualizer({
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [size, setSize] = useState({ width: 0, height: 0 });
     const [viewportState, setViewportState] = useState<ViewportState | null>(null);
-    // Labels default on, matching TTAV (state.unified.ts: showLabel/showIndex
-    // both true). They collision-cull, so only a readable subset lands.
+    // Labels default on, matching TTAV (state.unified.ts: showLabel/showIndex both
+    // true). Density is handled in the overlay — a gap, a budget, and a priority
+    // order — rather than by switching them off past some size.
     const [showLabels, setShowLabels] = useState(true);
 
     // EmbeddingView needs explicit pixel dimensions.
@@ -94,7 +103,13 @@ export function InlineVisualizer({
             if (slot === undefined) {
                 slot = categoryColors.length;
                 labelToCategory.set(label, slot);
-                categoryColors.push(TAB10[label] ?? FALLBACK_COLOR);
+                // Context points get faded. A full-token probe is ~99.9% context
+                // (5288 of 5292 in one measured case), so at equal weight the four
+                // points the probe is actually about vanish into the crowd. Fading
+                // rather than hiding keeps the shape of the distribution readable,
+                // which is what the context is there to show.
+                const isContext = (bundle.classes[label] ?? '').endsWith('_context');
+                categoryColors.push(withAlpha(TAB10[label] ?? FALLBACK_COLOR, isContext ? 0.28 : 1));
             }
             category[i] = slot;
 
@@ -113,7 +128,16 @@ export function InlineVisualizer({
             count: bundle.labels.filter(l => l === label).length,
         })).filter(entry => entry.count > 0);
 
-        return { data: { x, y, category }, categoryColors, dataPoints, legend };
+        // Who gets a label first when space runs out. Sources and targets are what
+        // a probe is about, so they precede context; without this the budget went
+        // to whichever tokens happened to sit early in the train sample.
+        const labelOrder = Array.from({ length: n }, (_, i) => i).sort((a, b) => {
+            const ctxA = (bundle.classes[bundle.labels[a] ?? 0] ?? '').endsWith('_context') ? 1 : 0;
+            const ctxB = (bundle.classes[bundle.labels[b] ?? 0] ?? '').endsWith('_context') ? 1 : 0;
+            return ctxA - ctxB || a - b;
+        });
+
+        return { data: { x, y, category }, categoryColors, dataPoints, legend, labelOrder };
     }, [bundle]);
 
     // One hover state, two directions: a point hover reports the token upward,
@@ -159,6 +183,7 @@ export function InlineVisualizer({
             textList: bundle.textList,
             showLabel: showLabels,
             showIndex: showLabels,
+            labelOrder: prepared.labelOrder,
             pointSize: POINT_SIZE,
         },
     }), [bundle.links, bundle.textList, prepared, hoveredPoint, selectedPoints, showLabels]);

@@ -932,6 +932,7 @@ function TokenSpan({
     onClick,
     title,
     hovered = false,
+    located = false,
     onHoverChange,
 }: {
     token: string;
@@ -940,6 +941,8 @@ function TokenSpan({
     title?: string;
     /** Linked to the scatter plot: true when this token's point is hovered. */
     hovered?: boolean;
+    /** An endpoint of the pair the reader just opened; scrolled to and ringed. */
+    located?: boolean;
     onHoverChange?: (hovered: boolean) => void;
 }) {
     const display = token === '\n' ? '↵\n' : token === '  ' ? '→' : token;
@@ -958,10 +961,29 @@ function TokenSpan({
         if (hovered) ref.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     }, [hovered]);
 
+    // Opening a pair scrolls its endpoints into view, centred — this is a jump to
+    // somewhere the reader was not looking, so showing the surrounding code helps.
+    //
+    // Only the listing's own box moves, unlike the hover case above. Expanding a
+    // card locates in two listings at once (the group's and the card's own), and
+    // scrollIntoView would have both of them yanking the page to different places.
+    // The reader just clicked; the page is already where they want it.
+    useEffect(() => {
+        if (!located) return;
+        const el = ref.current;
+        const box = el?.closest('pre');
+        if (!el || !box) return;
+        const elRect = el.getBoundingClientRect();
+        const boxRect = box.getBoundingClientRect();
+        box.scrollTop += (elRect.top - boxRect.top) - (boxRect.height - elRect.height) / 2;
+    }, [located]);
+
     return (
         <span
             ref={ref}
-            className={`${styles.token} ${styles[`token-${state}`]}${hovered ? ` ${styles['token-linked']}` : ''}`}
+            className={`${styles.token} ${styles[`token-${state}`]}`
+                + (hovered ? ` ${styles['token-linked']}` : '')
+                + (located ? ` ${styles['token-located']}` : '')}
             onClick={onClick}
             title={title}
             onMouseEnter={onHoverChange ? () => onHoverChange(true) : undefined}
@@ -1066,12 +1088,15 @@ function TrainSampleViewer({
     detail,
     highlightPairs,
     linkedTokenIndex,
+    locatedPair,
     onTokenHover,
 }: {
     detail: TrainSampleDetail;
     highlightPairs: CorrelationPair[];
     /** Train-side token currently hovered in the scatter plot, if any. */
     linkedTokenIndex?: number | null;
+    /** Endpoints of the pair the reader expanded, to scroll to and ring. */
+    locatedPair?: { source: number; target: number } | null;
     onTokenHover?: (idx: number | null) => void;
 }) {
     const tokens = useMemo(() => decodeTokens(detail.full_tokens), [detail]);
@@ -1090,12 +1115,15 @@ function TrainSampleViewer({
                         let state: TokenState = i >= detail.answer_start_index ? 'response' : 'normal';
                         if (isTgt) state = 'selected';
                         else if (isSrc) state = 'source-highlight';
+                        const isLocated = locatedPair != null
+                            && (i === locatedPair.source || i === locatedPair.target);
                         return (
                             <TokenSpan
                                 key={i}
                                 token={tok}
                                 state={state}
                                 hovered={linkedTokenIndex === i}
+                                located={isLocated}
                                 onHoverChange={onTokenHover
                                     ? (isHovered) => onTokenHover(isHovered ? i : null)
                                     : undefined}
@@ -1115,11 +1143,14 @@ function PairCard({
     detail,
     selected,
     onToggleSelect,
+    onLocate,
 }: {
     pair: CorrelationPair;
     detail?: TrainSampleDetail;
     selected?: boolean;
     onToggleSelect?: () => void;
+    /** Called when this card opens, so the full train listing can scroll to it. */
+    onLocate?: () => void;
 }) {
     const [expanded, setExpanded] = useState(false);
     const { bg, fg } = cosSimilarityColor(pair.cos_sim);
@@ -1129,7 +1160,15 @@ function PairCard({
             className={styles.pairCard}
             style={selected ? { borderColor: '#7c3aed', boxShadow: '0 0 0 1px rgba(124,58,237,0.18)' } : undefined}
         >
-            <div className={styles.pairCardHeader} onClick={() => setExpanded(e => !e)}>
+            <div
+                className={styles.pairCardHeader}
+                onClick={() => setExpanded(e => {
+                    // Locate on open only. Firing on close would scroll the listing
+                    // just as the reader dismisses the card.
+                    if (!e) onLocate?.();
+                    return !e;
+                })}
+            >
                 {onToggleSelect && (
                     <button
                         type="button"
@@ -1195,7 +1234,18 @@ function PairCard({
                         </div>
                     </div>
                     {detail && (
-                        <TrainSampleViewer detail={detail} highlightPairs={[pair]} />
+                        // This listing exists to show one pair, so it opens scrolled
+                        // to it. Without a locate the reader lands at the top of a
+                        // 2500-token sample and has to hunt for the two tokens the
+                        // card is about.
+                        <TrainSampleViewer
+                            detail={detail}
+                            highlightPairs={[pair]}
+                            locatedPair={{
+                                source: pair.train_correlation.source_token_index,
+                                target: pair.train_correlation.target_token_index,
+                            }}
+                        />
                     )}
                 </div>
             )}
@@ -1230,6 +1280,18 @@ function TrainSampleGroup({
     onTokenHover?: (idx: number | null) => void;
 }) {
     const [collapsed, setCollapsed] = useState(false);
+    // Which pair the reader last opened. Local to the group because the listing it
+    // scrolls and the cards that set it are both rendered here.
+    const [locatedPairId, setLocatedPairId] = useState<string | null>(null);
+    const locatedPair = useMemo(() => {
+        const found = pairs.find(p => p.id === locatedPairId);
+        return found
+            ? {
+                source: found.train_correlation.source_token_index,
+                target: found.train_correlation.target_token_index,
+            }
+            : null;
+    }, [pairs, locatedPairId]);
     const bestSim = Math.max(...pairs.map(p => p.cos_sim));
     const { bg, fg } = cosSimilarityColor(bestSim);
     const selectedPairIdSet = useMemo(() => new Set(selectedPairIds ?? []), [selectedPairIds]);
@@ -1285,6 +1347,7 @@ function TrainSampleGroup({
                                 detail={detail}
                                 highlightPairs={pairs}
                                 linkedTokenIndex={linkedTokenIndex}
+                                locatedPair={locatedPair}
                                 onTokenHover={onTokenHover}
                             />
                         </div>
@@ -1320,6 +1383,7 @@ function TrainSampleGroup({
                                 detail={detail}
                                 selected={selectedPairIdSet.has(pair.id)}
                                 onToggleSelect={onTogglePairSelection ? () => onTogglePairSelection(trainIdx, pair.id) : undefined}
+                                onLocate={() => setLocatedPairId(pair.id)}
                             />
                         ))}
                     </div>
@@ -1953,6 +2017,15 @@ export function ReportPanel({
                         contextRadius: 1,
                         includeFullTrain: true,
                         focusTrainIndices,
+                        // Lets the API skip the TTAV upload when this page is going
+                        // to draw the probe itself — it reads the projection off
+                        // disk, so shipping the bundle to TTAV would be wasted work.
+                        renderTarget: visualizerMode,
+                        // Which pairs get ringed in the plot. The bundle still holds
+                        // every pair of the group; this only says which endpoints
+                        // are the ones the user asked about, so a 100+ pair group
+                        // doesn't light up almost every point.
+                        focusPairIds: selectedPairs.map(pair => pair.id),
                         probePairs: pairs.map(pair => ({
                             id: pair.id,
                             trainSourceIndex: pair.train_correlation.source_token_index,
