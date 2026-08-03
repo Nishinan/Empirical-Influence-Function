@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from src.export_real_ttav_bundle import DEFAULT_MODEL_PATH, build_real_bundle_payload
+from src.export_probe_bundle_from_pt import build_probe_payload as build_probe_from_pt
 from src.export_train_probe_bundle import build_train_probe_bundle_payload
 from src.export_ttav_bundle import build_bundle_payload, infer_sample_id, upload_bundle
 
@@ -155,6 +156,49 @@ def write_local_bundle_cache(sample_id: str, payload: dict, explicit_path: str |
 def load_local_bundle_cache(sample_id: str, explicit_path: str | None = None) -> dict:
     payload_path = _resolve_cache_payload_path(sample_id, explicit_path)
     return json.loads(payload_path.read_text(encoding="utf-8"))
+
+
+def _find_token_embeddings(base_sample_id: str, train_sample_id: int) -> tuple[str, str] | None:
+    """Locate the test and train .pt for a sample, or None if either is absent.
+
+    Layout, one directory per sample id (i.e. per model variant):
+
+        token_embeddings/{base_sample_id}/test.pt
+        token_embeddings/{base_sample_id}/train_{train_sample_id}.pt
+
+    Keeping a variant's test and train vectors together is what makes adapter
+    consistency structural rather than a thing to remember: embeddings from two
+    different fine-tunes sit at cosine ~0.89 for identical tokens (versus ~0.9998
+    within one), so a probe mixing them measures the checkpoints as much as the
+    tokens. The directory name reuses the sample id the report filename already
+    resolves to — no new naming rule to drift out of sync.
+
+    Override the root with EIF_TOKEN_EMBEDDING_ROOT when the files live off-repo.
+    """
+    root = Path(os.environ.get("EIF_TOKEN_EMBEDDING_ROOT", "").strip() or (REPO_ROOT / "token_embeddings"))
+    test_pt = root / base_sample_id / "test.pt"
+    train_pt = root / base_sample_id / f"train_{train_sample_id}.pt"
+    if test_pt.exists() and train_pt.exists():
+        return str(test_pt), str(train_pt)
+    return None
+
+
+def _write_probe_projection_cache(probe_sample_id: str, payload: dict, projection) -> Path:
+    """Persist the slim view the report page reads, under the probe's cache name.
+
+    Only projection.json: the report page's canvas never reads `embeddings`, and
+    they are ~99% of the bytes (1.3 MB versus 250 MB for one probe here). The full
+    payload still goes to TTAV in-memory when the new-window mode asks for it, so
+    nothing is lost by leaving it off disk.
+    """
+    out_dir = PREGENERATED_REAL_BUNDLE_ROOT / probe_sample_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slim = json.loads(json.dumps(payload))
+    slim["bundle"]["projection"] = projection.tolist()
+    slim["bundle"].pop("embeddings", None)
+    path = out_dir / "projection.json"
+    path.write_text(json.dumps(slim), encoding="utf-8")
+    return path
 
 
 def _make_probe_sample_id(
@@ -564,6 +608,13 @@ class TTAVBundleRequestHandler(BaseHTTPRequestHandler):
         include_full_train = bool(req.get("includeFullTrain", False))
         raw_focus_train_indices = req.get("focusTrainIndices", [])
         focus_train_indices = raw_focus_train_indices if isinstance(raw_focus_train_indices, list) else []
+        # Which surface will draw this probe. Defaults to "window" so any caller
+        # that predates this field keeps the original upload-and-navigate flow.
+        render_target = "inline" if str(req.get("renderTarget", "")).strip() == "inline" else "window"
+        raw_focus_pair_ids = req.get("focusPairIds", [])
+        focus_pair_ids = [str(x) for x in raw_focus_pair_ids] if isinstance(raw_focus_pair_ids, list) else []
+        probe_built_from_pt = False
+        pt_arrays = None
         model_path = str(req.get("modelPath", "")).strip() or str(DEFAULT_MODEL_PATH)
         ttav_upload_url = str(req.get("ttavUploadUrl", "")).strip()
         ttav_url = str(req.get("ttavUrl", "")).strip()
@@ -602,7 +653,67 @@ class TTAVBundleRequestHandler(BaseHTTPRequestHandler):
                 print(f"[probe] sampleId={base_sample_id} trainSampleId={train_sample_id} cache={cache_source}", flush=True)
                 _set_prepare_status(status_key, "cache_hit", "Matching train probe bundle cache found", active=True)
             else:
-                if CACHE_ONLY_MODE:
+                # Precomputed token vectors turn the expensive step into a lookup:
+                # building a probe normally needs the model in memory, which is what
+                # CACHE_ONLY_MODE exists to prevent, but with .pt files on disk the
+                # whole thing takes ~3s on CPU. Tried before the cache-only refusal
+                # so that path only fires when there are genuinely no embeddings.
+                pt_paths = _find_token_embeddings(base_sample_id, train_sample_id)
+                if pt_paths is not None:
+                    test_pt, train_pt = pt_paths
+                    print(f"[probe] sampleId={base_sample_id} trainSampleId={train_sample_id} "
+                          f"building from .pt (no model load)", flush=True)
+                    _set_prepare_status(status_key, "building_probe",
+                                        "Building probe from precomputed embeddings", active=True)
+                    try:
+                        payload, _embeddings, _projection = build_probe_from_pt(
+                            report_path=str(report_json_path),
+                            test_pt_path=test_pt,
+                            train_pt_path=train_pt,
+                            train_id=train_sample_id,
+                            test_target=test_target_index,
+                            test_source=test_source_index,
+                            sample_id=probe_sample_id,
+                            # The report's tokens and the .pt's can diverge inside the
+                            # generated output when they record different runs; keep
+                            # the aligned prefix rather than refusing outright, and
+                            # let the endpoint-range check reject edges it can't place.
+                            truncate_to_aligned=True,
+                            # Only the ticked pairs get source/target roles, so the
+                            # plot rings what the user chose instead of every
+                            # endpoint in a 100+ pair group.
+                            focus_pair_ids=focus_pair_ids or None,
+                        )
+                    except Exception as build_exc:
+                        message = f"Building the probe from precomputed embeddings failed: {build_exc}"
+                        print(f"[probe] sampleId={base_sample_id} build_from_pt failed: {build_exc}", flush=True)
+                        _set_prepare_status(status_key, "error", message, active=False, error=True)
+                        self._send_json(400, {"status": "error", "message": message})
+                        return
+
+                    # Written as projection.json so the report page can read it
+                    # without parsing a payload that would be ~190x larger.
+                    #
+                    # Under the *stable* name, not probe_sample_id: that one hashes
+                    # the request parameters, while the report page fetches the id
+                    # returned as pregeneratedSampleId, which is derived from the
+                    # anchoring edge. Writing under the hash puts the file somewhere
+                    # nothing ever looks — a silent 404 with a success response.
+                    _write_probe_projection_cache(
+                        _stable_probe_sample_id(
+                            base_sample_id, train_sample_id, test_target_index, test_source_index
+                        ),
+                        payload,
+                        _projection,
+                    )
+                    probe_built_from_pt = True
+                    # build_probe_from_pt hands the arrays back separately so the
+                    # inline path never has to materialise them. The TTAV upload
+                    # below does need them in the payload, so keep them to hand
+                    # and fold them in only on that branch.
+                    pt_arrays = (_embeddings, _projection)
+
+                elif CACHE_ONLY_MODE:
                     # Building a probe always requires loading the model, and this
                     # server is configured never to do that.
                     message = (
@@ -616,34 +727,81 @@ class TTAVBundleRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(404, {"status": "error", "message": message})
                     return
 
-                _set_prepare_status(status_key, "building_probe", "Building train-sample embedding probe", active=True)
-                payload = build_train_probe_bundle_payload(
-                    report_json_path=str(report_json_path),
-                    model_path=model_path,
-                    train_sample_id=train_sample_id,
-                    probe_pairs=probe_pairs,
-                    sample_id=base_sample_id,
-                    embedding_type="contextual",
-                    hidden_layer=-1,
-                    vis_method=vis_method,
-                    vis_id=vis_id,
-                    context_radius=context_radius,
-                    include_full_train=include_full_train,
-                    focus_train_indices=focus_train_indices,
-                    progress_callback=lambda stage, message: _set_prepare_status(status_key, stage, message, active=True),
-                )
+                else:
+                    _set_prepare_status(status_key, "building_probe", "Building train-sample embedding probe", active=True)
+                    payload = build_train_probe_bundle_payload(
+                        report_json_path=str(report_json_path),
+                        model_path=model_path,
+                        train_sample_id=train_sample_id,
+                        probe_pairs=probe_pairs,
+                        sample_id=base_sample_id,
+                        embedding_type="contextual",
+                        hidden_layer=-1,
+                        vis_method=vis_method,
+                        vis_id=vis_id,
+                        context_radius=context_radius,
+                        include_full_train=include_full_train,
+                        focus_train_indices=focus_train_indices,
+                        progress_callback=lambda stage, message: _set_prepare_status(status_key, stage, message, active=True),
+                    )
 
             payload["sample_id"] = probe_sample_id
             payload["vis_method"] = vis_method
             payload["vis_id"] = vis_id
             payload["overwrite"] = True
-            if not probe_cache_hit:
+            # A probe built from .pt has already been written as projection.json,
+            # which is the only file the in-page canvas reads. Re-writing the full
+            # cache would materialise the embeddings this path exists to avoid.
+            if not probe_cache_hit and not probe_built_from_pt:
                 _set_prepare_status(status_key, "writing_local_cache", "Writing train probe bundle cache", active=True)
                 write_local_bundle_cache(probe_sample_id, payload, explicit_path=explicit_cache_path)
 
             upload_result = None
             upload_error = None
             browser_upload_required = False
+
+            # The report page draws the plot itself in "本页显示" mode, reading the
+            # projection straight off disk — TTAV is not in that picture at all, so
+            # uploading to it is pure cost (tens of MB per click). "新窗口" mode is
+            # unchanged: it navigates to the TTAV app, which can only show a bundle
+            # that was uploaded.
+            if render_target == "inline":
+                _set_prepare_status(status_key, "completed",
+                                    "Probe ready for in-page rendering (TTAV upload skipped)",
+                                    active=False)
+                print(f"[probe] sampleId={base_sample_id} trainSampleId={train_sample_id} "
+                      f"renderTarget=inline — skipping TTAV upload", flush=True)
+                self._send_json(200, {
+                    "status": "success",
+                    "sampleId": probe_sample_id,
+                    "pregeneratedSampleId": _stable_probe_sample_id(
+                        base_sample_id, train_sample_id, test_target_index, test_source_index
+                    ),
+                    "renderTarget": "inline",
+                    "builtFromPrecomputedEmbeddings": probe_built_from_pt,
+                    "probeCacheHit": probe_cache_hit,
+                    "contentPath": None,
+                    "visMethod": vis_method,
+                    "visId": vis_id,
+                    "trainSampleId": train_sample_id,
+                    "selectedIndices": payload.get("selected_indices", []),
+                    "targetIndex": payload.get("target_index"),
+                    "promptLen": payload.get("bundle", {}).get("prompt_len", 0),
+                    "comparisonSummary": payload.get("comparison_summary"),
+                    "browserUploadRequired": False,
+                    "bundlePayload": None,
+                })
+                return
+
+            # registerEIFBundle validates that bundle.embeddings and .projection are
+            # present and the right length, so a .pt-built payload has to be
+            # completed before it can be uploaded — without this it fails with a
+            # bare HTTP 400 and falls back to asking the browser to upload the same
+            # incomplete payload.
+            if probe_built_from_pt and pt_arrays is not None:
+                payload["bundle"]["embeddings"] = pt_arrays[0].tolist()
+                payload["bundle"]["projection"] = pt_arrays[1].tolist()
+
             _set_prepare_status(status_key, "uploading_to_ttav", "Uploading train probe to TTAV", active=True)
             try:
                 upload_result = upload_bundle(ttav_upload_url, payload)
