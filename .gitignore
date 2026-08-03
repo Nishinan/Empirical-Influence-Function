@@ -226,6 +226,9 @@ samples*.md
 *.json
 *.md
 !README.md
+# Runbooks are opt-in: *.md above exists to keep scratch notes and generated
+# reports out, not to hide docs people are meant to follow.
+!RUN_PAIR_BUNDLE.md
 .DS_Store
 reports/
 .vite/results.txt
